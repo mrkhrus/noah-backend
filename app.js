@@ -64,8 +64,8 @@ async function verifyIdToken(token) {
   // requires a non-empty sub (the uid) and iat/auth_time in the past.
   const now = Math.floor(Date.now() / 1000);
   if (!payload.sub || typeof payload.sub !== 'string') throw new Error('Token has no subject.');
-  if (typeof payload.iat !== 'number' || payload.iat > now) throw new Error('Token issued in the future.');
-  if (typeof payload.auth_time === 'number' && payload.auth_time > now) {
+  if (typeof payload.iat !== 'number' || payload.iat > now + 60) throw new Error('Token issued in the future.');
+  if (typeof payload.auth_time === 'number' && payload.auth_time > now + 60) {
     throw new Error('Token auth_time in the future.');
   }
   return { uid: payload.sub, email: payload.email || null };
@@ -103,8 +103,13 @@ async function listUserCollection(uid, collection, idToken) {
 }
 
 const app = express();
-const origins = (process.env.ALLOWED_ORIGINS || '*').split(',').map((s) => s.trim());
-app.use(cors({ origin: origins.includes('*') ? true : origins }));
+const origins = (process.env.ALLOWED_ORIGINS || '*')
+  .split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean);
+app.use(cors({
+  origin: origins.includes('*') ? true : origins,
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+}));
 app.use(express.json({ limit: '64kb' }));
 
 app.get('/health', (req, res) => {
@@ -156,13 +161,18 @@ app.post('/api/chat', requireAuth, async (req, res) => {
     reminderLines.length ? 'User\'s open reminders/tasks:\n- ' + reminderLines.join('\n- ') : '',
   ].filter(Boolean).join('\n\n');
 
-  const contents = [
-    ...history.filter((h) => h && h.text).map((h) => ({
-      role: h.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: String(h.text).slice(0, 4000) }],
-    })),
-    { role: 'user', parts: [{ text: message }] },
-  ];
+  // Gemini requires contents to start with a user turn and alternate roles.
+  // History can contain consecutive same-role turns (e.g. offline replies),
+  // so drop leading model turns and merge consecutive same-role turns.
+  const contents = [];
+  for (const h of [...history.filter((x) => x && x.text), { role: 'user', text: message }]) {
+    const role = h.role === 'assistant' ? 'model' : 'user';
+    const text = String(h.text).slice(0, 4000);
+    if (contents.length === 0 && role === 'model') continue;
+    const last = contents[contents.length - 1];
+    if (last && last.role === role) last.parts[0].text += '\n' + text;
+    else contents.push({ role, parts: [{ text }] });
+  }
 
   try {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
@@ -170,6 +180,7 @@ app.post('/api/chat', requireAuth, async (req, res) => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
       body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents }),
+      signal: AbortSignal.timeout(45000),
     });
     const payload = await geminiRes.json().catch(() => ({}));
     if (!geminiRes.ok) {
@@ -179,7 +190,15 @@ app.post('/api/chat', requireAuth, async (req, res) => {
       });
     }
     const reply = payload?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('').trim();
-    if (!reply) return res.status(502).json({ error: 'The AI service returned an empty reply. Please try again.', type: 'upstream' });
+    if (!reply) {
+      const blocked = payload?.promptFeedback?.blockReason || payload?.candidates?.[0]?.finishReason === 'SAFETY';
+      return res.status(502).json({
+        error: blocked
+          ? 'NOAH cannot answer that request. Please rephrase and try again.'
+          : 'The AI service returned an empty reply. Please try again.',
+        type: 'upstream',
+      });
+    }
     return res.json({ reply, model: GEMINI_MODEL });
   } catch {
     return res.status(502).json({ error: 'Could not reach the AI service. Check the server connection and try again.', type: 'upstream' });
@@ -187,4 +206,10 @@ app.post('/api/chat', requireAuth, async (req, res) => {
 });
 
 app.use((req, res) => res.status(404).json({ error: 'Not found.', type: 'invalid_input' }));
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err?.type === 'entity.too.large') return res.status(413).json({ error: 'Message is too long.', type: 'invalid_input' });
+  if (err instanceof SyntaxError) return res.status(400).json({ error: 'Invalid request format.', type: 'invalid_input' });
+  return res.status(500).json({ error: 'Server error. Please try again.', type: 'upstream' });
+});
 module.exports = app;
